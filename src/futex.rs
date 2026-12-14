@@ -4,9 +4,9 @@
 //! before) every wake. For the single-cursor queues it is the publication
 //! cursor itself — every publish advances it. A multi-cursor queue (the
 //! broadcast, which has one cursor per lane) instead points waiters at a
-//! dedicated wake counter that a publish bumps only when a waiter is present
-//! (see [`Waiters::bump_and_wake`]); there the caller's `check` is what gates
-//! on real data, and the counter exists only to break a racing `FUTEX_WAIT`.
+//! dedicated wake counter that a publish bumps only when a consumer is parked
+//! (see [`Parked::wake`]); there the caller's `check` is what gates on real
+//! data, and the counter exists only to break a racing `FUTEX_WAIT`.
 //!
 //! # Why no wake is lost
 //!
@@ -174,12 +174,24 @@ impl Waiters {
         let count = waiters.min(count).min(MAX_WAKE_COUNT) as u32;
         imp::wake(cursor, count);
     }
+}
 
-    /// As [`Self::wait_for`], on a `word` that only [`Self::bump_and_wake`]
-    /// advances. A waiter sets the count to 1 instead of incrementing it, and
-    /// the first publish to see it clears it, so a waiter that never returns
-    /// costs one wake, not one per publish.
-    pub(crate) fn wait_for_bump<T>(
+const AWAKE: usize = 0;
+const PARKED: usize = 1;
+
+/// Flag that a consumer sets before sleeping on a dedicated wake counter. The
+/// first publish to see it clears it and wakes every sleeper, so a park costs
+/// one wake however many publishes follow, and a consumer that never returns
+/// costs one wake, not one per publish.
+#[derive(Default)]
+#[repr(C)]
+pub(crate) struct Parked {
+    flag: CacheAlignedAtomicSize,
+}
+
+impl Parked {
+    /// As [`Waiters::wait_for`], on a `word` that only [`Self::wake`] advances.
+    pub(crate) fn wait_for<T>(
         &self,
         word: &AtomicUsize,
         spins: usize,
@@ -189,7 +201,8 @@ impl Waiters {
         if let Some(value) = check() {
             return Ok(value);
         }
-        let deadline = deadline_from_timeout(timeout);
+        let start = Instant::now();
+        let deadline = start.checked_add(timeout);
         for _ in 0..spins {
             spin_loop();
             if let Some(value) = check() {
@@ -198,40 +211,49 @@ impl Waiters {
         }
 
         loop {
-            // Snapshot first: the bump that clears the count must change it.
+            // A park leaves the flag set, so don't park without time to sleep.
+            if start.elapsed() >= timeout {
+                return Err(WaitError::Timeout);
+            }
+            // Snapshot first: the bump that clears the flag must change it.
             let snapshot = word.load(Ordering::Acquire);
-            self.waiters.store(1, Ordering::Relaxed);
+            self.flag.store(PARKED, Ordering::Relaxed);
             fence(Ordering::SeqCst);
             if let Some(value) = check() {
                 return Ok(value);
             }
-            Self::wait(word, snapshot, deadline)?;
+            Waiters::wait(word, snapshot, deadline)?;
             if let Some(value) = check() {
                 return Ok(value);
             }
         }
     }
 
-    /// Bumps `word` and wakes all registered waiters — but only if any are
-    /// registered, so a queue with no blocked waiter never writes the shared
-    /// `word` on its hot path.
+    /// Bumps `word` and wakes every sleeper, but only if a consumer is parked,
+    /// so a queue with no blocked consumer never writes `word` on its hot path.
     ///
-    /// Unlike [`Self::wake`], the bump is conditional and done here: `word` is a
-    /// dedicated wake counter that the caller does **not** otherwise advance, so
-    /// this increment is what breaks a racing waiter's `FUTEX_WAIT`. Callers must
+    /// `word` is a dedicated wake counter that the caller does **not** otherwise
+    /// advance, so this bump is what breaks a racing `FUTEX_WAIT`. Callers must
     /// have published the real data (the lane cursors a waiter rechecks) with a
-    /// Release store before calling; the fence here pairs that with a registering
+    /// Release store before calling; the fence here pairs that with a parking
     /// waiter (see module docs).
-    pub(crate) fn bump_and_wake(&self, word: &AtomicUsize) {
+    pub(crate) fn wake(&self, word: &AtomicUsize) {
         fence(Ordering::SeqCst);
-        if self.waiters.load(Ordering::Relaxed) == 0 || self.waiters.swap(0, Ordering::Relaxed) == 0
-        {
+        let nothing_parked = self.flag.load(Ordering::Relaxed) == AWAKE;
+        if nothing_parked {
+            return;
+        }
+        let another_publisher_claimed_it = self.flag.swap(AWAKE, Ordering::Relaxed) == AWAKE;
+        if another_publisher_claimed_it {
             return;
         }
 
         // Change the futex word so a waiter that snapshotted it but has not yet
-        // slept bounces out of `FUTEX_WAIT` with `EAGAIN`. Release, so a waiter
-        // whose snapshot sees the bump also sees the publication.
+        // slept bounces out of `FUTEX_WAIT` with `EAGAIN`. The fences order the
+        // published data; Release instead pairs with the waiter's Acquire
+        // snapshot, so a waiter whose snapshot includes this bump set its flag
+        // after the swap above, and this publisher cannot have cleared it and
+        // left it asleep. Loom deadlocks if either side is relaxed.
         word.fetch_add(1, Ordering::Release);
         imp::wake(word, MAX_WAKE_COUNT as u32);
     }
@@ -471,11 +493,11 @@ mod tests {
 
     #[test]
     fn a_waiter_that_never_returns_costs_one_wake() {
-        let waiters = Waiters::default();
+        let parked = Parked::default();
         let word = AtomicUsize::new(0);
-        waiters.waiters.store(1, Ordering::Relaxed);
+        parked.flag.store(PARKED, Ordering::Relaxed);
         for _ in 0..100 {
-            waiters.bump_and_wake(&word);
+            parked.wake(&word);
         }
         assert_eq!(word.load(Ordering::Relaxed), 1);
     }

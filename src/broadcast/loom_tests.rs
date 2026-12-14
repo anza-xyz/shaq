@@ -111,16 +111,16 @@ fn replacement_producer_respects_joining_consumer() {
 #[test]
 fn publication_wakes_waiter() {
     loom::model(|| {
-        let waiters = Arc::new(Waiters::default());
+        let parked = Arc::new(Parked::default());
         let published = Arc::new(AtomicUsize::new(0));
         let wake_word = Arc::new(AtomicUsize::new(0));
         let consumer = {
-            let waiters = waiters.clone();
+            let parked = parked.clone();
             let published = published.clone();
             let wake_word = wake_word.clone();
             thread::spawn(move || {
-                waiters
-                    .wait_for_bump(&wake_word, 0, Duration::MAX, || {
+                parked
+                    .wait_for(&wake_word, 0, Duration::MAX, || {
                         (published.load(Ordering::Acquire) == 1).then_some(())
                     })
                     .unwrap();
@@ -128,34 +128,33 @@ fn publication_wakes_waiter() {
         };
 
         published.store(1, Ordering::Release);
-        waiters.bump_and_wake(&wake_word);
+        parked.wake(&wake_word);
         consumer.join().unwrap();
     });
 }
 
-// A publisher that finds the count already cleared by another skips the wake;
+// A publisher that finds the flag already cleared by another skips the wake;
 // the waiter must rearm when it parks again and still see both publications.
 #[test]
-fn publication_after_a_cleared_count_wakes_waiter() {
+fn publication_after_a_cleared_flag_wakes_waiter() {
     let mut model = loom::model::Builder::new();
     model.preemption_bound = Some(2);
     model.check(|| {
-        let waiters = Arc::new(Waiters::default());
+        let parked = Arc::new(Parked::default());
         let lanes = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
         let wake_word = Arc::new(AtomicUsize::new(0));
         let publishers: Vec<_> = (0..2)
             .map(|lane| {
-                let (waiters, lanes, wake_word) =
-                    (waiters.clone(), lanes.clone(), wake_word.clone());
+                let (parked, lanes, wake_word) = (parked.clone(), lanes.clone(), wake_word.clone());
                 thread::spawn(move || {
                     lanes[lane].store(1, Ordering::Release);
-                    waiters.bump_and_wake(&wake_word);
+                    parked.wake(&wake_word);
                 })
             })
             .collect();
 
-        waiters
-            .wait_for_bump(&wake_word, 0, Duration::MAX, || {
+        parked
+            .wait_for(&wake_word, 0, Duration::MAX, || {
                 lanes
                     .iter()
                     .all(|lane| lane.load(Ordering::Acquire) == 1)
@@ -164,6 +163,37 @@ fn publication_after_a_cleared_count_wakes_waiter() {
             .unwrap();
         for publisher in publishers {
             publisher.join().unwrap();
+        }
+    });
+}
+
+// Two consumers share the flag: a publish must wake both.
+#[test]
+fn every_sleeping_consumer_is_woken() {
+    let mut model = loom::model::Builder::new();
+    model.preemption_bound = Some(2);
+    model.check(|| {
+        let parked = Arc::new(Parked::default());
+        let published = Arc::new(AtomicUsize::new(0));
+        let wake_word = Arc::new(AtomicUsize::new(0));
+        let consumers: Vec<_> = (0..2)
+            .map(|_| {
+                let (parked, published, wake_word) =
+                    (parked.clone(), published.clone(), wake_word.clone());
+                thread::spawn(move || {
+                    parked
+                        .wait_for(&wake_word, 0, Duration::MAX, || {
+                            (published.load(Ordering::Acquire) == 1).then_some(())
+                        })
+                        .unwrap();
+                })
+            })
+            .collect();
+
+        published.store(1, Ordering::Release);
+        parked.wake(&wake_word);
+        for consumer in consumers {
+            consumer.join().unwrap();
         }
     });
 }
