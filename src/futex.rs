@@ -175,6 +175,43 @@ impl Waiters {
         imp::wake(cursor, count);
     }
 
+    /// As [`Self::wait_for`], on a `word` that only [`Self::bump_and_wake`]
+    /// advances. A waiter sets the count to 1 instead of incrementing it, and
+    /// the first publish to see it clears it, so a waiter that never returns
+    /// costs one wake, not one per publish.
+    pub(crate) fn wait_for_bump<T>(
+        &self,
+        word: &AtomicUsize,
+        spins: usize,
+        timeout: Duration,
+        mut check: impl FnMut() -> Option<T>,
+    ) -> Result<T, WaitError> {
+        if let Some(value) = check() {
+            return Ok(value);
+        }
+        let deadline = deadline_from_timeout(timeout);
+        for _ in 0..spins {
+            spin_loop();
+            if let Some(value) = check() {
+                return Ok(value);
+            }
+        }
+
+        loop {
+            // Snapshot first: the bump that clears the count must change it.
+            let snapshot = word.load(Ordering::Acquire);
+            self.waiters.store(1, Ordering::Relaxed);
+            fence(Ordering::SeqCst);
+            if let Some(value) = check() {
+                return Ok(value);
+            }
+            Self::wait(word, snapshot, deadline)?;
+            if let Some(value) = check() {
+                return Ok(value);
+            }
+        }
+    }
+
     /// Bumps `word` and wakes all registered waiters — but only if any are
     /// registered, so a queue with no blocked waiter never writes the shared
     /// `word` on its hot path.
@@ -187,16 +224,16 @@ impl Waiters {
     /// waiter (see module docs).
     pub(crate) fn bump_and_wake(&self, word: &AtomicUsize) {
         fence(Ordering::SeqCst);
-        let waiters = self.waiters.load(Ordering::Relaxed);
-        if waiters == 0 {
+        if self.waiters.load(Ordering::Relaxed) == 0 || self.waiters.swap(0, Ordering::Relaxed) == 0
+        {
             return;
         }
 
         // Change the futex word so a waiter that snapshotted it but has not yet
-        // slept bounces out of `FUTEX_WAIT` with `EAGAIN`.
-        word.fetch_add(1, Ordering::Relaxed);
-        let count = waiters.min(MAX_WAKE_COUNT) as u32;
-        imp::wake(word, count);
+        // slept bounces out of `FUTEX_WAIT` with `EAGAIN`. Release, so a waiter
+        // whose snapshot sees the bump also sees the publication.
+        word.fetch_add(1, Ordering::Release);
+        imp::wake(word, MAX_WAKE_COUNT as u32);
     }
 }
 
@@ -425,5 +462,21 @@ mod imp {
                 index += 1;
             }
         }
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_waiter_that_never_returns_costs_one_wake() {
+        let waiters = Waiters::default();
+        let word = AtomicUsize::new(0);
+        waiters.waiters.store(1, Ordering::Relaxed);
+        for _ in 0..100 {
+            waiters.bump_and_wake(&word);
+        }
+        assert_eq!(word.load(Ordering::Relaxed), 1);
     }
 }

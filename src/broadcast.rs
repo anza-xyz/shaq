@@ -391,7 +391,7 @@ struct SharedQueueHeader {
     payload_size: usize,
     payload_align: usize,
     identifier: u64,
-    /// Count of consumers blocked waiting for any lane to publish.
+    /// Nonzero while a consumer may be blocked waiting for any lane to publish.
     waiters: Waiters,
     /// Futex word for blocked consumers: bumped only when a publish wakes one
     /// (the lane cursors carry the data; this only breaks a racing wait).
@@ -757,7 +757,7 @@ impl SharedQueue {
         let header = self.header();
         header
             .waiters
-            .wait_for(&header.wake_seq, spins, timeout, check)
+            .wait_for_bump(&header.wake_seq, spins, timeout, check)
     }
 
     /// Claims a free consumer index in the global ownership table.
