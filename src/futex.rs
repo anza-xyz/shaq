@@ -51,6 +51,20 @@ fn remaining_until(deadline: Instant) -> Result<Duration, WaitError> {
         .ok_or(WaitError::Timeout)
 }
 
+fn wait(
+    cursor: &AtomicUsize,
+    expected: SequenceNumber,
+    deadline: Option<Instant>,
+) -> Result<(), WaitError> {
+    // Avoid entering the platform wait backend if a publication already
+    // advanced the cursor after the caller's post-registration recheck.
+    if cursor.load(Ordering::Acquire) != expected {
+        return Ok(());
+    }
+
+    imp::wait(cursor, expected, deadline)
+}
+
 #[derive(Default)]
 #[repr(C)]
 pub(crate) struct Waiters {
@@ -113,7 +127,7 @@ impl Waiters {
             // Platform waits can return after a matching wake or a spurious
             // wake, so success only means the caller's condition should be
             // checked again.
-            let wait_result = Self::wait(cursor, snapshot, deadline);
+            let wait_result = wait(cursor, snapshot, deadline);
             self.unregister();
             wait_result?;
 
@@ -136,20 +150,6 @@ impl Waiters {
 
     fn unregister(&self) {
         self.waiters.fetch_sub(1, Ordering::AcqRel);
-    }
-
-    fn wait(
-        cursor: &AtomicUsize,
-        expected: SequenceNumber,
-        deadline: Option<Instant>,
-    ) -> Result<(), WaitError> {
-        // Avoid entering the platform wait backend if a publication already
-        // advanced the cursor after the caller's post-registration recheck.
-        if cursor.load(Ordering::Acquire) != expected {
-            return Ok(());
-        }
-
-        imp::wait(cursor, expected, deadline)
     }
 
     /// Wakes up to `count` waiters registered against `cursor`.
@@ -201,8 +201,7 @@ impl Parked {
         if let Some(value) = check() {
             return Ok(value);
         }
-        let start = Instant::now();
-        let deadline = start.checked_add(timeout);
+        let deadline = deadline_from_timeout(timeout);
         for _ in 0..spins {
             spin_loop();
             if let Some(value) = check() {
@@ -212,7 +211,7 @@ impl Parked {
 
         loop {
             // A park leaves the flag set, so don't park without time to sleep.
-            if start.elapsed() >= timeout {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(WaitError::Timeout);
             }
             // Snapshot first: the bump that clears the flag must change it.
@@ -222,7 +221,7 @@ impl Parked {
             if let Some(value) = check() {
                 return Ok(value);
             }
-            Waiters::wait(word, snapshot, deadline)?;
+            wait(word, snapshot, deadline)?;
             if let Some(value) = check() {
                 return Ok(value);
             }
