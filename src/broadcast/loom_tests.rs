@@ -8,10 +8,14 @@ use loom::thread;
 const CAPACITY: usize = 1;
 
 fn broadcast() -> Broadcast<usize> {
+    broadcast_with_slots(1)
+}
+
+fn broadcast_with_slots(consumer_slots: usize) -> Broadcast<usize> {
     let config = BroadcastConfig {
         capacity: CAPACITY,
         producer_slots: 1,
-        consumer_slots: 1,
+        consumer_slots,
     };
     let layout = QueueLayout::new::<usize>(&config).unwrap();
     let region = Region::alloc(NonZeroUsize::new(layout.total).unwrap()).unwrap();
@@ -65,8 +69,21 @@ fn joining_consumer_protects_unread_cell() {
 // transfer must preserve the ordering required by the join handshake.
 #[test]
 fn replacement_producer_respects_joining_consumer() {
-    loom::model(|| {
+    model_producer_handoff(false);
+}
+
+#[test]
+fn replacement_producer_respects_restarting_consumer() {
+    model_producer_handoff(true);
+}
+
+fn model_producer_handoff(interrupted_join: bool) {
+    loom::model(move || {
         let broadcast = broadcast();
+        // Simulate death immediately after claiming the index, before
+        // installing any limit that might mask a missed handshake.
+        let interrupted =
+            interrupted_join.then(|| broadcast.shared_queue.acquire_consumer_index().unwrap());
         let mut producer = broadcast.producer().unwrap();
         let writer = thread::spawn(move || {
             assert!(producer.try_write(0).is_ok());
@@ -87,7 +104,12 @@ fn replacement_producer_respects_joining_consumer() {
             }
         });
 
-        let mut consumer = broadcast.consumer().unwrap();
+        let mut consumer = if let Some(index) = interrupted {
+            // SAFETY: the abandoned JOINING slot has no live owner or rival.
+            unsafe { broadcast.recover_consumer(index) }.unwrap()
+        } else {
+            broadcast.consumer().unwrap()
+        };
         let next = consumer.core.next_for_lane(0);
         let guard = consumer.try_reserve_read();
         writer.join().unwrap();
@@ -102,6 +124,68 @@ fn replacement_producer_respects_joining_consumer() {
             "replacement overwrote an unread cell"
         );
         drop(guard);
+    });
+}
+
+// Leave a fully joined slot behind without constructing a live handle.
+fn abandoned_consumer(broadcast: &Broadcast<usize>) -> usize {
+    let queue = &broadcast.shared_queue;
+    let index = queue.acquire_consumer_index().unwrap();
+    for lane in queue.producer_lanes() {
+        ConsumerCore::join_lane(&lane, index);
+    }
+    queue.activate_consumer_index(index);
+    index
+}
+
+#[test]
+fn resume_pins_unread_cell_across_other_consumer_join_and_drop() {
+    loom::model(|| {
+        let broadcast = broadcast_with_slots(2);
+        let index = abandoned_consumer(&broadcast);
+        let mut producer = broadcast.producer().unwrap();
+        producer.try_write(0).unwrap();
+        drop(producer);
+
+        let other = broadcast.clone();
+        let worker = thread::spawn(move || {
+            // The scan must skip the abandoned ACTIVE slot. Joining at 1
+            // leaves only the recovering consumer protecting sequence 0.
+            let consumer = other.consumer().unwrap();
+            assert_ne!(consumer.index(), index);
+            assert_eq!(consumer.core.next_for_lane(0), 1);
+            drop(consumer);
+            let mut replacement = other.producer().unwrap();
+            assert!(replacement.try_write(1).is_err());
+        });
+
+        // SAFETY: no live owner and the other join cannot claim this slot.
+        let mut resumed = unsafe { broadcast.recover_consumer(index) }.unwrap();
+        worker.join().unwrap();
+        assert_eq!(resumed.try_read(), Some(0));
+        assert!(broadcast.producer().unwrap().try_write(1).is_ok());
+    });
+}
+
+#[test]
+fn force_release_publishes_free_after_clearing_limits() {
+    loom::model(|| {
+        let broadcast = broadcast();
+        let index = abandoned_consumer(&broadcast);
+        let other = broadcast.clone();
+        let cleanup = thread::spawn(move || {
+            // SAFETY: the owner is dead. The only join can acquire this
+            // ACTIVE slot only once force_release publishes FREE.
+            unsafe { other.force_release(index) }.unwrap();
+        });
+        let joined = broadcast.consumer();
+        cleanup.join().unwrap();
+        // A scan before FREE can fail. Either way the new limit must survive.
+        let consumer = joined.unwrap_or_else(|_| broadcast.consumer().unwrap());
+        assert_eq!(consumer.index(), index);
+        let mut producer = broadcast.producer().unwrap();
+        producer.try_write(0).unwrap();
+        assert!(producer.try_write(1).is_err());
     });
 }
 

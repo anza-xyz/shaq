@@ -121,8 +121,8 @@ impl ConsumerState {
     /// has complete lane cursors and can resume them. A free or joining index is
     /// kept in the joining phase so recovery can restart every lane safely.
     ///
-    /// The caller guarantees that no live handle uses the index and serializes
-    /// recovery with joins, drops, and other recovery operations.
+    /// Exclude competing claims. A join's CAS fails on ACTIVE or JOINING,
+    /// but could claim FREE between our load and store.
     pub(crate) fn begin_recovery(&self, index: usize) -> ConsumerRecoveryMode {
         let slot = self.slot(index);
         if slot.load(Ordering::Acquire) == CONSUMER_ACTIVE {
