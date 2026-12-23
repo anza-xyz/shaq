@@ -46,10 +46,6 @@
 //! or that embedded pointers and references are valid in every process that
 //! reads them.
 //!
-//! Recovery is an externally serialized operation. Do not race recovery or
-//! force-release with other recovery operations, with joins/drops for the same
-//! queue, or with a still-live owner of the index being recovered.
-//!
 //! The region is a fixed header (magic/version, the global consumer-ownership
 //! table, and the blocked-consumer wake counter) followed by one lane block per
 //! producer.
@@ -182,20 +178,14 @@ where
         Consumer::from_queue(self.shared_queue.clone())
     }
 
-    /// Takes over a consumer index whose owner died. A fully joined consumer
-    /// **resumes where the dead owner left off** on each lane — its unread items
-    /// are still pinned by its reserve limit, so they are delivered. If the
-    /// owner died before joining every lane, recovery instead restarts every
-    /// lane at its current publication frontier. To unconditionally restart
-    /// fresh, [`force_release`](Self::force_release) the index and `join` it.
+    /// Resumes a dead consumer at its saved cursors. An interrupted join
+    /// restarts at each lane's publication frontier.
     ///
     /// # Safety
-    /// - The consumer that previously owned `consumer_index` must be dead and
-    ///   no other live handle may use it. Two consumers sharing an index
-    ///   corrupts each other's cursor.
-    /// - Recovery must be serialized externally; it must not race with other
-    ///   recovery/force-release operations or with producer/consumer joins or
-    ///   drops on the same queue.
+    /// - The previous owner must be dead. No live handle, including one from
+    ///   an earlier recovery, may use `consumer_index`.
+    /// - Prevent concurrent acquisition, recovery, release or force-release
+    ///   of this index. If it might be free, exclude joins that could claim it.
     pub unsafe fn recover_consumer(&self, consumer_index: usize) -> Result<Consumer<T>, Error> {
         Consumer::recover_in_queue(self.shared_queue.clone(), consumer_index)
     }
@@ -295,17 +285,11 @@ impl<T> Broadcast<T> {
         SliceConsumer::from_queue(self.shared_queue.clone())
     }
 
-    /// Takes over a consumer index whose owner died. A fully joined consumer
-    /// resumes where the dead owner left off on each lane. If the owner died
-    /// before joining every lane, recovery instead restarts every lane at its
-    /// current publication frontier.
+    /// Recovers a byte-slice consumer as in [`Broadcast::recover_consumer`].
     ///
     /// # Safety
-    /// - the consumer that owned `index` must be dead and no other live handle
-    ///   may use it.
-    /// - Recovery must be serialized externally; it must not race with other
-    ///   recovery/force-release operations or with producer/consumer joins or
-    ///   drops on the same queue.
+    /// Uphold the requirements of [`Broadcast::recover_consumer`] and
+    /// [`Self::slice_consumer`].
     pub unsafe fn recover_slice_consumer(
         &self,
         consumer_index: usize,
@@ -313,14 +297,14 @@ impl<T> Broadcast<T> {
         SliceConsumer::recover_in_queue(self.shared_queue.clone(), consumer_index)
     }
 
-    /// Force-releases a consumer index whose owner died, returning it to the
-    /// free pool.
+    /// Frees a dead consumer's index, discarding its unread items.
     ///
     /// # Safety
-    /// - `index` must be dead
-    ///   and no other live handle may use it.
-    /// - Force-release must be serialized externally, with the same restrictions
-    ///   as [`Self::recover_consumer`]/[`Self::recover_slice_consumer`].
+    /// - The previous owner must be dead. No live handle, including one from
+    ///   an earlier recovery, may still own `index`.
+    /// - Exclude competing recovery, release or force-release of this index.
+    /// - Prevent acquisition until this call marks the slot free. If it might
+    ///   already be free, serialize this call with joins that could claim it.
     pub unsafe fn force_release(&self, index: usize) -> Result<(), Error> {
         ConsumerCore::force_release(&self.shared_queue, index)
     }
@@ -1207,6 +1191,7 @@ impl ConsumerCore {
         for producer_lane in queue.producer_lanes() {
             producer_lane.consumer_state().release(index);
         }
+        // Publish FREE last so cleanup cannot clear a new owner's limits.
         queue.release_consumer_index(index);
         Ok(())
     }
@@ -1396,32 +1381,17 @@ impl<T: Copy> Consumer<T> {
         Broadcast::from_queue(self.core.queue.clone())
     }
 
-    /// Takes over a consumer index whose owner died. A fully joined consumer
-    /// **resumes where the dead owner left off** on each lane — its unread items
-    /// are still pinned by its reserve limit, so they are delivered. If the
-    /// owner died before joining every lane, recovery instead restarts every
-    /// lane at its current publication frontier. To unconditionally restart
-    /// fresh, [`force_release`](Self::force_release) the index and `join` it.
+    /// Recovers a consumer from `file`.
     ///
     /// # Safety
-    /// - All of [`Self::join`]'s requirements, plus: the consumer that owned
-    ///   `index` must be dead and no other live handle may use it — two consumers
-    ///   sharing an index corrupts each other's cursor.
-    /// - Recovery must be serialized externally; it must not race with other
-    ///   recovery/force-release operations or with producer/consumer joins or
-    ///   drops on the same queue.
+    /// Uphold the requirements of [`Self::join`] and [`Broadcast::recover_consumer`].
     pub unsafe fn recover(file: &File, index: usize) -> Result<Self, Error> {
         // SAFETY: the caller upholds the shared queue join requirements.
         let broadcast = unsafe { Broadcast::<T>::join(file) }?;
-        // SAFETY: the caller guarantees the previous owner is dead and
-        // serializes recovery.
+        // SAFETY: the caller upholds the per-index recovery requirements.
         unsafe { broadcast.recover_consumer(index) }
     }
 
-    /// # Safety
-    /// - Recovery must be serialized externally; it must not race with other
-    ///   recovery/force-release operations or with producer/consumer joins or
-    ///   drops on the same queue.
     fn recover_in_queue(queue: SharedQueue, index: usize) -> Result<Self, Error> {
         Ok(Self {
             core: ConsumerCore::recover_in_queue(queue, index)?,
@@ -1430,21 +1400,14 @@ impl<T: Copy> Consumer<T> {
         })
     }
 
-    /// Force-releases a consumer index whose owner died, returning it to the free
-    /// pool: the lanes are un-wedged and a later [`join`](Self::join) can reclaim
-    /// it fresh. Use this (rather than [`recover`](Self::recover)) when you want
-    /// to drop the dead consumer's unread values and choose a new start position.
+    /// Frees a dead consumer's index, discarding its unread items.
     ///
     /// # Safety
-    /// - As [`Self::join`], plus: the consumer that owned `index` must be dead and
-    ///   no other live handle may use it.
-    /// - Force-release must be serialized externally, with the same restrictions
-    ///   as [`Self::recover`].
+    /// Uphold the requirements of [`Self::join`] and [`Broadcast::force_release`].
     pub unsafe fn force_release(file: &File, index: usize) -> Result<(), Error> {
         // SAFETY: the caller upholds the Broadcast::join requirements.
         let broadcast = unsafe { Broadcast::<T>::join(file) }?;
-        // SAFETY: the caller guarantees the previous owner is dead and
-        // serializes force-release.
+        // SAFETY: the caller upholds the per-index force-release requirements.
         unsafe { broadcast.force_release(index) }
     }
 
@@ -1745,22 +1708,14 @@ impl SliceConsumer {
         self.core.payload_size()
     }
 
-    /// Takes over a consumer index whose owner died. A fully joined consumer
-    /// resumes where the dead owner left off on each lane. If the owner died
-    /// before joining every lane, recovery instead restarts every lane at its
-    /// current publication frontier.
+    /// Recovers a byte-slice consumer from `file`.
     ///
     /// # Safety
-    /// - All of [`Self::join`]'s requirements, plus: the consumer that owned
-    ///   `index` must be dead and no other live handle may use it.
-    /// - Recovery must be serialized externally; it must not race with other
-    ///   recovery/force-release operations or with producer/consumer joins or
-    ///   drops on the same queue.
+    /// Uphold the requirements of [`Self::join`] and [`Broadcast::recover_slice_consumer`].
     pub unsafe fn recover(file: &File, index: usize) -> Result<Self, Error> {
         // SAFETY: the caller upholds the untyped shared queue join requirements.
         let broadcast = unsafe { Broadcast::join_untyped(file) }?;
-        // SAFETY: the caller guarantees the previous owner is dead and
-        // serializes recovery.
+        // SAFETY: the caller guarantees exclusive recovery and initialized bytes.
         unsafe { broadcast.recover_slice_consumer(index) }
     }
 
@@ -1770,19 +1725,14 @@ impl SliceConsumer {
         })
     }
 
-    /// Force-releases a consumer index whose owner died, returning it to the
-    /// free pool.
+    /// Frees a dead consumer's index, discarding its unread items.
     ///
     /// # Safety
-    /// - As [`Self::join`], plus: the consumer that owned `index` must be dead
-    ///   and no other live handle may use it.
-    /// - Force-release must be serialized externally, with the same restrictions
-    ///   as [`Self::recover`].
+    /// Uphold the requirements of [`Self::join`] and [`Broadcast::force_release`].
     pub unsafe fn force_release(file: &File, index: usize) -> Result<(), Error> {
         // SAFETY: the caller upholds the untyped shared queue join requirements.
         let broadcast = unsafe { Broadcast::join_untyped(file) }?;
-        // SAFETY: the caller guarantees the previous owner is dead and
-        // serializes force-release.
+        // SAFETY: the caller upholds the per-index force-release requirements.
         unsafe { broadcast.force_release(index) }
     }
 
