@@ -3407,10 +3407,9 @@ mod tests {
 
         // Force-release frees it (clear limits + free the index); a fresh join
         // then reclaims it at the current publication frontier.
-        for lane in queue.producer_lanes() {
-            lane.consumer_state().release(index);
-        }
-        queue.release_consumer_index(index);
+        let broadcast = Broadcast::<Payload>::from_queue(queue.clone());
+        // SAFETY: the simulated owner is gone and no other operation competes.
+        unsafe { broadcast.force_release(index) }.unwrap();
         let mut fresh = Consumer::from_queue(queue.clone()).unwrap();
         assert_eq!(fresh.index(), index);
         assert_eq!(fresh.try_read(), None);
