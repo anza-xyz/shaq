@@ -1238,7 +1238,8 @@ impl ConsumerCore {
     fn lane(&self, lane: usize) -> &ProducerLane {
         debug_assert!(lane < self.lanes.len());
         // SAFETY: every caller passes a lane produced by this consumer's
-        // round-robin state or a guard/batch that was created from it.
+        // round-robin state, a range-checked lane view, or a guard/batch that
+        // was created from either.
         unsafe { self.lanes.get_unchecked(lane) }
     }
 
@@ -1265,13 +1266,7 @@ impl ConsumerCore {
         let producer_slots = self.queue.producer_slots();
         let mut lane = self.scan_start_lane;
         for _ in 0..producer_slots {
-            let sequence = self.next_for_lane(lane);
-            let published = self.lane(lane).published();
-            // Cursor wrap is not supported - simple comparison works here. An
-            // observed publication also proves that lane acquisition completed.
-            let lane_index = LaneIndex::new(lane);
-
-            if let Some(readable) = ReadableLane::try_new(lane_index, sequence, published) {
+            if let Some(readable) = self.readable_in(lane) {
                 return Some(readable);
             }
             lane = lane.wrapping_add(1);
@@ -1280,6 +1275,16 @@ impl ConsumerCore {
             }
         }
         None
+    }
+
+    /// Returns `lane` if its publication is ahead of this consumer's cursor.
+    /// The returned publication is the same load that proved readability.
+    fn readable_in(&self, lane: usize) -> Option<ReadableLane> {
+        let sequence = self.next_for_lane(lane);
+        let published = self.lane(lane).published();
+        // Cursor wrap is not supported - simple comparison works here. An
+        // observed publication also proves that lane acquisition completed.
+        ReadableLane::try_new(LaneIndex::new(lane), sequence, published)
     }
 
     /// Pointer to the published cell at `readable`'s next unread sequence.
@@ -1389,6 +1394,14 @@ impl<T: Copy> Consumer<T> {
     /// [`recover`](Self::recover) it if this consumer's process dies.
     pub fn index(&self) -> usize {
         self.core.index()
+    }
+
+    /// A view of one producer lane, or `None` if `lane` is out of range.
+    pub fn lane(&mut self, lane: usize) -> Option<Lane<'_, T>> {
+        (lane < self.core.queue.producer_slots()).then_some(Lane {
+            consumer: self,
+            lane,
+        })
     }
 
     /// Returns a lane-free handle that shares this consumer's queue mapping.
@@ -1530,6 +1543,35 @@ impl<T: Copy> Consumer<T> {
 // SAFETY: a consumer is single-threaded (read ops take `&mut self`) but may be
 // moved between threads.
 unsafe impl<T: Copy + Send> Send for Consumer<T> {}
+
+/// One producer lane of a [`Consumer`]. Reading here also moves where the
+/// consumer's round-robin [`Consumer::try_read`] starts, to the next lane.
+pub struct Lane<'a, T: Copy> {
+    consumer: &'a mut Consumer<T>,
+    lane: usize,
+}
+
+impl<T: Copy> core::fmt::Debug for Lane<'_, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Lane")
+            .field("lane_index", &self.lane)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: Copy> Lane<'_, T> {
+    /// True when this consumer has read everything published on the lane so
+    /// far. A snapshot: a producer may publish right after.
+    pub fn is_drained(&self) -> bool {
+        self.consumer.core.readable_in(self.lane).is_none()
+    }
+
+    /// The next value on this lane only, copied out, or `None`.
+    pub fn try_read(&mut self) -> Option<T> {
+        let readable = self.consumer.core.readable_in(self.lane)?;
+        Some(self.consumer.read_guard_for(readable).read())
+    }
+}
 
 /// An in-place borrow of one published value. The consumer's cursor stays at
 /// this value's sequence while the guard lives (so the producer cannot overwrite
@@ -1745,6 +1787,14 @@ impl SliceConsumer {
         self.core.payload_size()
     }
 
+    /// A view of one producer lane, or `None` if `lane` is out of range.
+    pub fn lane(&mut self, lane: usize) -> Option<SliceLane<'_>> {
+        (lane < self.core.queue.producer_slots()).then_some(SliceLane {
+            consumer: self,
+            lane,
+        })
+    }
+
     /// Takes over a consumer index whose owner died. A fully joined consumer
     /// resumes where the dead owner left off on each lane. If the owner died
     /// before joining every lane, recovery instead restarts every lane at its
@@ -1858,6 +1908,37 @@ impl SliceConsumer {
 // SAFETY: a slice consumer is single-threaded (read ops take `&mut self`) but
 // may be moved between threads.
 unsafe impl Send for SliceConsumer {}
+
+/// One producer lane of a [`SliceConsumer`]. Reading here also moves where the
+/// consumer's round-robin [`SliceConsumer::try_read`] starts, to the next lane.
+pub struct SliceLane<'a> {
+    consumer: &'a mut SliceConsumer,
+    lane: usize,
+}
+
+impl core::fmt::Debug for SliceLane<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SliceLane")
+            .field("lane_index", &self.lane)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SliceLane<'_> {
+    /// True when this consumer has read everything published on the lane so
+    /// far. A snapshot: a producer may publish right after.
+    pub fn is_drained(&self) -> bool {
+        self.consumer.core.readable_in(self.lane).is_none()
+    }
+
+    /// The next payload on this lane only, or `None`. The guard holds this
+    /// consumer's cursor until it is dropped.
+    #[must_use]
+    pub fn try_read(&mut self) -> Option<SliceReadGuard<'_>> {
+        let readable = self.consumer.core.readable_in(self.lane)?;
+        Some(self.consumer.read_guard_for(readable))
+    }
+}
 
 /// An in-place borrow of one published payload as bytes.
 #[must_use]
@@ -2004,6 +2085,8 @@ mod tests {
         assert_debug::<SliceReadGuard<'static>>();
         assert_debug::<SliceReadBatch<'static>>();
         assert_debug::<ReadGuard<'static, DebugAndCopy>>();
+        assert_debug::<Lane<'static, CopyOnly>>();
+        assert_debug::<SliceLane<'static>>();
     }
 
     type Payload = u64;
@@ -2353,6 +2436,72 @@ mod tests {
 
         let guard = consumer.try_read().expect("remaining item");
         assert_eq!(guard.as_slice(), 13u64.to_ne_bytes());
+    }
+
+    #[test]
+    fn try_read_alternates_lanes_round_robin() {
+        let mut first = create_heap_producer(BroadcastConfig {
+            capacity: 4,
+            producer_slots: 2,
+            consumer_slots: 1,
+        });
+        let mut second = first.broadcast_handle().producer().unwrap();
+        let mut consumer = first.broadcast_handle().consumer().unwrap();
+        assert!(first.try_write_slice(&[1, 2]));
+        assert!(second.try_write_slice(&[11, 12]));
+
+        assert_eq!((first.index(), second.index()), (0, 1));
+        let read = [0; 4].map(|_| consumer.try_read().unwrap());
+        assert_eq!(read, [1, 11, 2, 12]);
+        assert!(consumer.try_read().is_none());
+    }
+
+    #[test]
+    fn lane_reads_only_the_chosen_lane() {
+        let mut first = create_heap_producer(BroadcastConfig {
+            capacity: 4,
+            producer_slots: 2,
+            consumer_slots: 1,
+        });
+        let mut second = first.broadcast_handle().producer().unwrap();
+        let mut consumer = first.broadcast_handle().consumer().unwrap();
+        assert!(first.try_write_slice(&[1, 2]));
+        assert!(second.try_write(11).is_ok());
+
+        let mut lane = consumer.lane(first.index()).unwrap();
+        assert!(!lane.is_drained());
+        assert_eq!(lane.try_read(), Some(1));
+        assert_eq!(lane.try_read(), Some(2));
+        assert!(lane.is_drained());
+        assert_eq!(lane.try_read(), None);
+
+        assert_eq!(consumer.try_read(), Some(11));
+        assert!(consumer.lane(2).is_none());
+    }
+
+    #[test]
+    fn slice_lane_reads_only_the_chosen_lane() {
+        let mut first = create_heap_producer(BroadcastConfig {
+            capacity: 4,
+            producer_slots: 2,
+            consumer_slots: 1,
+        });
+        let mut second = first.broadcast_handle().producer().unwrap();
+        // SAFETY: `Payload` is `u64`, whose entire representation is initialized.
+        let mut consumer = unsafe { first.broadcast_handle().slice_consumer() }.unwrap();
+        assert!(first.try_write(1).is_ok());
+        assert!(second.try_write(11).is_ok());
+
+        let mut lane = consumer.lane(first.index()).unwrap();
+        assert!(!lane.is_drained());
+        assert_eq!(lane.try_read().unwrap().as_slice(), 1u64.to_ne_bytes());
+        assert!(lane.is_drained());
+        assert!(lane.try_read().is_none());
+
+        let guard = consumer.try_read().unwrap();
+        assert_eq!(guard.as_slice(), 11u64.to_ne_bytes());
+        drop(guard);
+        assert!(consumer.lane(2).is_none());
     }
 
     #[cfg(not(miri))]
